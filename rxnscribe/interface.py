@@ -1,9 +1,8 @@
-import os
 import argparse
+from functools import lru_cache
 from typing import List
 import PIL
 import torch
-from torch.profiler import profile, record_function, ProfilerActivity
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -11,32 +10,61 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from .pix2seq import build_pix2seq_model
 from .tokenizer import get_tokenizer
 from .dataset import make_transforms
-from .data import postprocess_reactions, postprocess_bboxes, postprocess_coref_results, ReactionImageData, ImageData, CorefImageData
+from .label_fallback import add_missing_labels
+from .data import postprocess_reactions, postprocess_reactions_batch, postprocess_bboxes, postprocess_coref_results, ReactionImageData, ImageData, CorefImageData
 
 from molscribe import MolScribe
 from huggingface_hub import hf_hub_download
 import easyocr
 
 
+def _load_ckpt(path):
+    """torch.load with mmap: the optimizer/scheduler state in the file (2/3 of its size) is never paged into RAM."""
+    try:
+        return torch.load(path, map_location=torch.device('cpu'), mmap=True)
+    except Exception:  # legacy (non-zip) checkpoint: mmap unsupported
+        return torch.load(path, map_location=torch.device('cpu'))
+
+
 class RxnScribe:
 
-    def __init__(self, model_path, device=None):
+    def __init__(self, model_path, device=None, molscribe_instance=None, molscribe_ckpt_path=None):
         """
         RxnScribe Interface
         :param model_path: path of the model checkpoint.
         :param device: torch device, defaults to be CPU.
+        :param molscribe_instance: MolScribe instance, defaults to None
+        :param molscribe_ckpt_path: path to MolScribe checkpoint, defaults to None
         """
         args = self._get_args()
         args.format = 'reaction'
-        states = torch.load(model_path, map_location=torch.device('cpu'))
+        states = _load_ckpt(model_path)
         if device is None:
             device = torch.device('cpu')
         self.device = device
         self.tokenizer = get_tokenizer(args)
         self.model = self.get_model(args, self.tokenizer, self.device, states['state_dict'])
         self.transform = make_transforms('test', augment=False, debug=False)
-        self.molscribe = self.get_molscribe()
         self.ocr_model = self.get_ocr_model()
+        self.molscribe_ckpt_path = molscribe_ckpt_path
+        self._molscribe = molscribe_instance
+
+    @property
+    def molscribe(self):
+        if self._molscribe is None:
+            self.init_molscribe()
+        return self._molscribe
+
+    @lru_cache(maxsize=None)
+    def init_molscribe(self):
+        """
+        Set model to custom checkpoint
+        Parameters:
+            ckpt_path: path to checkpoint to use, if None then will use default
+        """
+        if self.molscribe_ckpt_path is None:
+            self.molscribe_ckpt_path = hf_hub_download("yujieq/MolScribe", "swin_base_char_aux_1m680k.pth")
+        self._molscribe = MolScribe(self.molscribe_ckpt_path, device=self.device)
 
     def _get_args(self):
         parser = argparse.ArgumentParser()
@@ -80,20 +108,21 @@ class RxnScribe:
         model.eval()
         return model
 
-    def get_molscribe(self):
-        ckpt_path = hf_hub_download("yujieq/MolScribe", "swin_base_char_aux_1m.pth")
-        molscribe = MolScribe(ckpt_path, device=self.device)
-        return molscribe
-
     def get_ocr_model(self):
-        reader = easyocr.Reader(['en'], gpu=(self.device.type == 'cuda'))
+        reader = easyocr.Reader(["en"], gpu=str(self.device).startswith("cuda"))   # CPU-only machines: no CUDA warning, no GPU attempt
         return reader
 
-    def predict_images(self, input_images: List, batch_size=16, molscribe=False, ocr=False):
-        # images: a list of PIL images
+    def predict_images(self, input_images: List, batch_size=16, molscribe=False, ocr=False, molscribe_batch_size=32):
+        """
+        images: a list of PIL images. The reaction model runs in batches of `batch_size`; then the molecules of ALL images are read by
+        MolScribe together, in batches of `molscribe_batch_size` (postprocess_reactions_batch: faster than one call per image, same SMILES).
+        molscribe_batch_size=0 (or None): one MolScribe call per image, with only that image's molecules (about 3), as before the batching.
+        Use it on a shared GPU: a full batch of molecules keeps more VRAM in PyTorch's cache, and other processes on the card (MarkushGlyph,
+        DECIMER) then run out of memory. On CPU / MPS the batch is the faster choice and costs no extra memory.
+        """
         device = self.device
         tokenizer = self.tokenizer['reaction']
-        predictions = []
+        raw = []
         for idx in range(0, len(input_images), batch_size):
             batch_images = input_images[idx:idx+batch_size]
             images, refs = zip(*[self.transform(image) for image in batch_images])
@@ -101,15 +130,17 @@ class RxnScribe:
             with torch.no_grad():
                 pred_seqs, pred_scores = self.model(images, max_len=tokenizer.max_len)
             for i, (seqs, scores) in enumerate(zip(pred_seqs, pred_scores)):
-                reactions = tokenizer.sequence_to_data(seqs.tolist(), scores.tolist(), scale=refs[i]['scale'])
-                reactions = postprocess_reactions(
-                    reactions,
-                    image=input_images[i],
-                    molscribe=self.molscribe if molscribe else None,
-                    ocr=self.ocr_model if ocr else None
-                )
-                predictions.append(reactions)
-        return predictions
+                raw.append(tokenizer.sequence_to_data(seqs.tolist(), scores.tolist(), scale=refs[i]['scale']))
+        if not molscribe_batch_size or molscribe_batch_size <= 0:
+            return [postprocess_reactions(reactions, image=image, molscribe=self.molscribe if molscribe else None,
+                                          ocr=self.ocr_model if ocr else None)
+                    for reactions, image in zip(raw, input_images)]
+        return postprocess_reactions_batch(
+            raw, list(input_images),
+            molscribe=self.molscribe if molscribe else None,
+            ocr=self.ocr_model if ocr else None,
+            batch_size=molscribe_batch_size,
+        )
 
     def predict_image(self, image, **kwargs):
         predictions = self.predict_images([image], **kwargs)
@@ -144,7 +175,7 @@ class RxnScribe:
             plt.close(fig)
         return results
 
-    def draw_predictions_combined(self, predictions, image=None, image_file=None):
+    def draw_predictions_combined(self, predictions, image=None, image_file=None, show=False):
         assert image or image_file
         data = ReactionImageData(predictions=predictions, image=image, image_file=image_file)
         h, w = np.array([data.height, data.width]) * 10 / max(data.height, data.width)
@@ -164,21 +195,26 @@ class RxnScribe:
         canvas.draw()
         buf = canvas.buffer_rgba()
         result_image = np.asarray(buf)
+        if show:
+            plt.show()
         plt.close(fig)
         return result_image
 
 class MolDetect:
 
-    def __init__(self, model_path, device = None, coref = False):
+    def __init__(self, model_path, device = None, coref = False, molscribe_instance=None, molscribe_ckpt_path=None):
         """
         MolDetect Interface
         :param model_path: path of the model checkpoint. 
         :param device: torch device, defaults to be CPU.
+        :param coref: whether to use COREF model, defaults to False
+        :param molscribe_instance: MolScribe instance, defaults to None
+        :param molscribe_ckpt_path: path of MolScribe checkpoint, defaults to None
         """
         args = self._get_args()
         if not coref: args.format = 'bbox'
         else: args.format = 'coref'
-        states = torch.load(model_path, map_location = torch.device('cpu'))
+        states = _load_ckpt(model_path)
         if device is None:
             device = torch.device('cpu')
         self.device = device 
@@ -186,7 +222,25 @@ class MolDetect:
         self.model = self.get_model(args, self.tokenizer, self.device, states['state_dict'])
         self.transform = make_transforms('test', augment=False, debug=False)
         self.ocr_model = self.get_ocr_model()
-        self.molscribe = self.get_molscribe()
+        self.molscribe_ckpt_path = molscribe_ckpt_path
+        self._molscribe = molscribe_instance
+
+    @property
+    def molscribe(self):
+        if self._molscribe is None:
+            self.init_molscribe()
+        return self._molscribe
+
+    @lru_cache(maxsize=None)
+    def init_molscribe(self):
+        """
+        Set model to custom checkpoint
+        Parameters:
+            ckpt_path: path to checkpoint to use, if None then will use default
+        """
+        if self.molscribe_ckpt_path is None:
+            self.molscribe_ckpt_path = hf_hub_download("yujieq/MolScribe", "swin_base_char_aux_1m680k.pth")
+        self._molscribe = MolScribe(self.molscribe_ckpt_path, device=self.device)
 
     def _get_args(self):
         parser = argparse.ArgumentParser()
@@ -231,16 +285,12 @@ class MolDetect:
         model.eval()
         return model
 
-    def get_molscribe(self): 
-        ckpt_path = hf_hub_download("yujieq/MolScribe", "swin_base_char_aux_1m.pth")
-        molscribe = MolScribe(ckpt_path, device=self.device)
-        return molscribe
-
     def get_ocr_model(self):
-        reader = easyocr.Reader(['en'], gpu = (self.device.type == 'cuda'))
-        return reader
+        """The label OCR: EasyOCR, or RapidOCR with LABEL_OCR_ENGINE=rapidocr (see rxnscribe/ocr_engines.py)."""
+        from .ocr_engines import make_ocr_reader
+        return make_ocr_reader(device=self.device)
     
-    def predict_images(self, input_images: List, batch_size = 16, molscribe = False, coref = False, ocr = False):
+    def predict_images(self, input_images: List, batch_size = 16, molscribe = False, coref = False, ocr = False, label_fallback = False):
         device = self.device
         if not coref:
             tokenizer = self.tokenizer['bbox']
@@ -256,25 +306,37 @@ class MolDetect:
             for i, (seqs, scores) in enumerate(zip(pred_seqs, pred_scores)):
                 bboxes = tokenizer.sequence_to_data(seqs.tolist(), scores.tolist(), scale=refs[i]['scale'])
                 if coref: 
-                    bboxes = postprocess_coref_results(bboxes, image = input_images[i], molscribe = self.molscribe if molscribe else None, ocr = self.ocr_model if ocr else None)
+                    bboxes = postprocess_coref_results(bboxes, image = batch_images[i], molscribe = self.molscribe if molscribe else None, ocr = self.ocr_model if ocr else None)
+                    if label_fallback:
+                        # decoder missed identifiers: find captions below molecules via layout + OCR
+                        bboxes = add_missing_labels(bboxes, batch_images[i], ocr = self.ocr_model)
                 if not coref:
-                    bboxes = postprocess_bboxes(bboxes, image = input_images[i], molscribe = self.molscribe if molscribe else None)
+                    bboxes = postprocess_bboxes(bboxes, image = batch_images[i], molscribe = self.molscribe if molscribe else None)
                 predictions.append(bboxes)
         return predictions
 
-    def predict_image(self, image, molscribe = False, coref = False, ocr = False):
-        predictions = self.predict_images([image], molscribe = molscribe, coref = coref, ocr = ocr)
+    def read_label_texts(self, predictions, images, ocr=None):
+        """
+        The OCR step of predict_images(coref=True, ocr=True) on its own: fills the text of every [Idt] box of `predictions`
+        (made with ocr=False) from `images`. Lets a caller run the model forward under a lock and the OCR (the slow part) outside it.
+        `ocr`: an easyocr.Reader (default: the model's own), e.g. a label_fallback.CachedOCR around it.
+        """
+        ocr = ocr if ocr is not None else self.ocr_model
+        return [postprocess_coref_results(p, image=img, molscribe=None, ocr=ocr) for p, img in zip(predictions, images)]
+
+    def predict_image(self, image, molscribe = False, coref = False, ocr = False, label_fallback = False):
+        predictions = self.predict_images([image], molscribe = molscribe, coref = coref, ocr = ocr, label_fallback = label_fallback)
         return predictions[0]
 
-    def predict_image_files(self, image_files: List, batch_size = 16, molscribe = False, coref = False, ocr = False):
+    def predict_image_files(self, image_files: List, batch_size = 16, molscribe = False, coref = False, ocr = False, label_fallback = False):
         input_images = []
         for path in image_files:
             image = PIL.Image.open(path).convert("RGB")
             input_images.append(image)
-        return self.predict_images(input_images, batch_size = batch_size, molscribe = molscribe, coref = coref, ocr = ocr)
+        return self.predict_images(input_images, batch_size = batch_size, molscribe = molscribe, coref = coref, ocr = ocr, label_fallback = label_fallback)
 
-    def predict_image_file(self, image_file: str, molscribe = False, coref = False, ocr = False, **kwargs):
-        predictions = self.predict_image_files([image_file], molscribe = molscribe, coref = coref, ocr = ocr)
+    def predict_image_file(self, image_file: str, molscribe = False, coref = False, ocr = False, label_fallback = False, **kwargs):
+        predictions = self.predict_image_files([image_file], molscribe = molscribe, coref = coref, ocr = ocr, label_fallback = label_fallback)
         return predictions[0]
     
     def draw_bboxes(self, predictions, image=None, image_file=None, coref = False):
